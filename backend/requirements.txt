@@ -8,6 +8,6 @@ opencv-python
 python-multipart
 pydantic
 httpx
-psycopg2-binary
+psycopg[binary]
 sqlalchemy
 email-validator
