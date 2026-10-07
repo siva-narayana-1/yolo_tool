@@ -120,10 +120,14 @@ class MaskProcessor:
 
     @staticmethod
     def process_masks(results, original_shape: Tuple[int, int],
-                     scale_factors: Tuple[float, float]) -> List[SegmentationResult]:
+                     scale_factors: Tuple[float, float],
+                     aggressive_smooth: bool = False) -> List[SegmentationResult]:
         """
         Process SAM2 results and return ranked segmentation results.
         Returns list of SegmentationResult ordered by confidence.
+
+        Args:
+            aggressive_smooth: Enable extra smoothing for fuzzy boundaries (water, shadows)
         """
         if not results or not results[0].masks:
             return []
@@ -138,8 +142,8 @@ class MaskProcessor:
                 # Get mask contour
                 mask_array = mask.data.cpu().numpy().astype(np.uint8)[0] * 255
 
-                # Fill small holes and smooth
-                mask_array = MaskProcessor._clean_mask(mask_array)
+                # Fill small holes and smooth (more aggressive if needed)
+                mask_array = MaskProcessor._clean_mask(mask_array, aggressive=aggressive_smooth)
 
                 # Get contours
                 contours, _ = cv2.findContours(mask_array, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -150,9 +154,17 @@ class MaskProcessor:
                 # Get largest contour
                 largest_contour = max(contours, key=cv2.contourArea)
 
-                # Simplify polygon
-                epsilon = 0.002 * cv2.arcLength(largest_contour, True)
+                # Simplify polygon with adaptive epsilon for smooth edges
+                contour_length = cv2.arcLength(largest_contour, True)
+                # Adaptive epsilon: more aggressive for larger contours
+                epsilon = max(0.001, 0.0015 * contour_length)
                 simplified = cv2.approxPolyDP(largest_contour, epsilon, True)
+
+                # Additional smoothing: apply Savitzky-Golay or contour approximation
+                if len(simplified) > 10:
+                    # For fuzzy boundaries (like water), use even more aggressive smoothing
+                    epsilon_aggressive = max(0.002, 0.002 * contour_length)
+                    simplified = cv2.approxPolyDP(largest_contour, epsilon_aggressive, True)
 
                 if len(simplified) < 3:
                     continue
@@ -190,14 +202,40 @@ class MaskProcessor:
         return processed
 
     @staticmethod
-    def _clean_mask(mask: np.ndarray) -> np.ndarray:
-        """Clean mask: fill holes, remove noise"""
-        # Fill small holes
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    def _clean_mask(mask: np.ndarray, aggressive: bool = False) -> np.ndarray:
+        """Clean mask: fill holes, remove noise, smooth edges
 
-        # Remove small noise
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        Args:
+            aggressive: Enable extra smoothing for fuzzy boundaries (water, shadows)
+        """
+        # Step 1: Fill small holes (helps with water/fuzzy objects)
+        kernel_size = (9, 9) if aggressive else (7, 7)
+        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
+        close_iters = 3 if aggressive else 2
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close, iterations=close_iters)
+
+        # Step 2: Remove small noise/speckles
+        kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open, iterations=1)
+
+        # Step 3: Aggressive smoothing with bilateral filter (preserves edges while smoothing)
+        if mask.max() > 0:  # Only if mask has content
+            if aggressive:
+                mask = cv2.bilateralFilter(mask.astype(np.uint8), 9, 100, 100)  # More aggressive
+            else:
+                mask = cv2.bilateralFilter(mask.astype(np.uint8), 7, 75, 75)
+
+        # Step 4: Gaussian blur for additional smoothing
+        blur_size = (7, 7) if aggressive else (5, 5)
+        mask = cv2.GaussianBlur(mask, blur_size, 0)
+
+        # Step 5: Threshold to binary
+        _, mask = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
+
+        # Step 6: Final smoothing pass with dilation then erosion
+        kernel_smooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        smooth_iters = 2 if aggressive else 1
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_smooth, iterations=smooth_iters)
 
         return mask
 
@@ -261,7 +299,8 @@ class SegmentationService:
         bbox: Optional[List[float]] = None,
         variant: str = "large",
         return_top_k: int = 1,
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        smooth_edges: bool = False
     ) -> Dict:
         """
         Run SAM2 inference with optimizations.
@@ -336,7 +375,12 @@ class SegmentationService:
                 raise ValueError("No valid prompt provided")
 
             # Process masks
-            all_masks = self.mask_processor.process_masks(results, original_shape, scale_factors)
+            all_masks = self.mask_processor.process_masks(
+                results,
+                original_shape,
+                scale_factors,
+                aggressive_smooth=smooth_edges
+            )
 
             if not all_masks:
                 raise ValueError("SAM failed to generate any masks")

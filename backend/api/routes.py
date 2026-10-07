@@ -207,6 +207,7 @@ class InferenceRequestSAM(BaseModel):
     variant: str = "large"  # "large", "base", or "small"
     return_top_k: int = 1  # Return top K masks ranked by confidence
     user_id: Optional[str] = None  # For multi-user tracking
+    smooth_edges: bool = False  # NEW: Enable aggressive edge smoothing for fuzzy boundaries
 
 class SaveLabelRequest(BaseModel):
     image_name: str
@@ -397,6 +398,9 @@ async def run_sam(req: InferenceRequestSAM):
     - Multi-user request queuing
     - Post-processing (hole filling, noise removal)
     """
+    request_id = str(uuid.uuid4())
+    user_id = "unknown"
+
     try:
         # Initialize service if needed
         await segmentation_service.initialize()
@@ -414,15 +418,23 @@ async def run_sam(req: InferenceRequestSAM):
         if req.points and len(req.points) > 0:
             points_data = [[p.x, p.y, p.label] for p in req.points]
 
-        # Run optimized inference
-        result = await segmentation_service.infer_sam(
-            image_path=image_path,
-            points=points_data,
-            bbox=req.bbox,
-            variant=req.variant,
-            return_top_k=req.return_top_k,
-            user_id=user_id
-        )
+        # Run optimized inference with timeout (60s max to prevent hanging)
+        try:
+            result = await asyncio.wait_for(
+                segmentation_service.infer_sam(
+                    image_path=image_path,
+                    points=points_data,
+                    bbox=req.bbox,
+                    variant=req.variant,
+                    return_top_k=req.return_top_k,
+                    user_id=user_id,
+                    smooth_edges=req.smooth_edges
+                ),
+                timeout=60.0  # 60 second timeout
+            )
+        except asyncio.TimeoutError:
+            print(f"[{request_id}] Inference timeout for user {user_id} on {req.image_name}")
+            raise HTTPException(status_code=408, detail="Image processing timeout - took too long")
 
         # Update user session
         session = session_manager.get_session(user_id)
@@ -456,10 +468,22 @@ async def run_sam(req: InferenceRequestSAM):
         else:
             raise HTTPException(status_code=500, detail="SAM failed to generate masks")
 
-    except HTTPException:
-        raise
+    except HTTPException as http_err:
+        raise http_err
+    except asyncio.TimeoutError:
+        print(f"[{request_id}] Inference timeout for user {user_id}")
+        raise HTTPException(status_code=408, detail="Inference timeout - image processing took too long")
+    except MemoryError:
+        print(f"[{request_id}] Out of memory - clearing cache")
+        segmentation_service.clear_models()
+        raise HTTPException(status_code=500, detail="Out of memory - cache cleared, please try again")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        import traceback
+        error_msg = f"[{request_id}] Inference error: {str(e)}"
+        print(error_msg)
+        traceback.print_exc()
+        # Return safe error without breaking app
+        raise HTTPException(status_code=500, detail=f"Segmentation failed: {str(e)[:100]}")
 
 @router.post("/user/session")
 async def create_user_session():
