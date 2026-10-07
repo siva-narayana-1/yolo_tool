@@ -154,20 +154,24 @@ class MaskProcessor:
                 # Get largest contour
                 largest_contour = max(contours, key=cv2.contourArea)
 
-                # Simplify polygon with adaptive epsilon for smooth edges
+                # Ultra-aggressive polygon simplification for professional smooth outlines
                 contour_length = cv2.arcLength(largest_contour, True)
-                # Adaptive epsilon: more aggressive for larger contours
-                epsilon = max(0.001, 0.0015 * contour_length)
-                simplified = cv2.approxPolyDP(largest_contour, epsilon, True)
 
-                # Additional smoothing: apply Savitzky-Golay or contour approximation
-                if len(simplified) > 10:
-                    # For fuzzy boundaries (like water), use even more aggressive smoothing
-                    epsilon_aggressive = max(0.002, 0.002 * contour_length)
-                    simplified = cv2.approxPolyDP(largest_contour, epsilon_aggressive, True)
+                # Two-pass aggressive simplification
+                epsilon1 = 0.006 * contour_length  # First: aggressive reduction
+                simplified = cv2.approxPolyDP(largest_contour, epsilon1, True)
 
+                # Second pass: even more aggressive for fuzzy boundaries
+                epsilon2 = max(0.010 * contour_length, 3.0)
+                simplified = cv2.approxPolyDP(simplified, epsilon2, True)
+
+                # Ensure valid polygon
                 if len(simplified) < 3:
-                    continue
+                    # If too aggressive, use moderate epsilon
+                    epsilon_moderate = 0.003 * contour_length
+                    simplified = cv2.approxPolyDP(largest_contour, epsilon_moderate, True)
+                    if len(simplified) < 3:
+                        continue
 
                 # Convert to pixel coordinates (undo preprocessing scale)
                 polygon_pixels = simplified.reshape(-1, 2)
@@ -203,39 +207,48 @@ class MaskProcessor:
 
     @staticmethod
     def _clean_mask(mask: np.ndarray, aggressive: bool = False) -> np.ndarray:
-        """Clean mask: fill holes, remove noise, smooth edges
+        """Ultra-aggressive professional-grade mask cleaning"""
+        # Priority: Quality over speed - always use aggressive cleaning
 
-        Args:
-            aggressive: Enable extra smoothing for fuzzy boundaries (water, shadows)
-        """
-        # Step 1: Fill small holes (helps with water/fuzzy objects)
-        kernel_size = (9, 9) if aggressive else (7, 7)
-        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
-        close_iters = 3 if aggressive else 2
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close, iterations=close_iters)
+        # Step 1: Remove small noise first
+        kernel_denoise = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_denoise, iterations=2)
 
-        # Step 2: Remove small noise/speckles
-        kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open, iterations=1)
+        # Step 2: Comprehensive hole filling
+        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close, iterations=4)
 
-        # Step 3: Aggressive smoothing with bilateral filter (preserves edges while smoothing)
-        if mask.max() > 0:  # Only if mask has content
-            if aggressive:
-                mask = cv2.bilateralFilter(mask.astype(np.uint8), 9, 100, 100)  # More aggressive
-            else:
-                mask = cv2.bilateralFilter(mask.astype(np.uint8), 7, 75, 75)
+        # Step 3: Binary thresholding to remove artifacts
+        _, mask = cv2.threshold(mask.astype(np.uint8), 128, 255, cv2.THRESH_BINARY)
 
-        # Step 4: Gaussian blur for additional smoothing
-        blur_size = (7, 7) if aggressive else (5, 5)
-        mask = cv2.GaussianBlur(mask, blur_size, 0)
+        # Step 4: Heavy bilateral filtering (edge-preserving blur)
+        if mask.max() > 0:
+            mask = cv2.bilateralFilter(mask.astype(np.uint8), 17, 200, 200)
 
-        # Step 5: Threshold to binary
-        _, mask = cv2.threshold(mask, 127, 255, cv2.THRESH_BINARY)
+        # Step 5: Strong Gaussian blur for smoothness
+        mask = cv2.GaussianBlur(mask, (13, 13), 2.0)
 
-        # Step 6: Final smoothing pass with dilation then erosion
-        kernel_smooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        smooth_iters = 2 if aggressive else 1
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_smooth, iterations=smooth_iters)
+        # Step 6: Median filtering removes outliers
+        mask = cv2.medianBlur(mask, 9)
+
+        # Step 7: Threshold again for clean binary
+        _, mask = cv2.threshold(mask, 120, 255, cv2.THRESH_BINARY)
+
+        # Step 8: Dilate to strengthen weak areas
+        kernel_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        mask = cv2.dilate(mask, kernel_dilate, iterations=1)
+
+        # Step 9: Final aggressive close
+        kernel_final = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_final, iterations=2)
+
+        # Step 10: Contour-based refinement - extract largest contour only
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            mask.fill(0)
+            largest = max(contours, key=cv2.contourArea)
+            # Draw with anti-aliasing for smooth edges
+            cv2.drawContours(mask, [largest], 0, 255, -1, cv2.LINE_AA)
 
         return mask
 
