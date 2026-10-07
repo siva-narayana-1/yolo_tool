@@ -1,158 +1,85 @@
 """
-Database module for user management and authentication.
-Handles MySQL/MariaDB connections and user operations.
+Database module for user management and authentication using PostgreSQL.
+Handles PostgreSQL connections with SQLAlchemy ORM.
 """
 
-import mysql.connector
-from mysql.connector import pooling
+import os
+from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime, Float
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, Session
 from datetime import datetime, timedelta
 import hashlib
 import secrets
-from typing import Optional, Dict, List
-import os
+from typing import Optional, Dict
 
-# Direct database configuration
-# Format: mysql://user:password@host:port/database
-# Example: mysql://i_track:mypassword123@44.222.126.134:1235/assimilate_seg
-
+# Get DATABASE_URL from environment
 DATABASE_URL = os.getenv(
     'DATABASE_URL',
-    'mysql://i_track:mypassword123@44.222.126.134:1235/assimilate_seg'
+    'postgresql://user:password@localhost:5432/assimilate_seg'
 )
 
-# Parse DATABASE_URL
-def parse_database_url(url: str) -> dict:
-    """Parse MySQL URL format: mysql://user:password@host:port/database"""
-    if not url.startswith('mysql://'):
-        raise ValueError("DATABASE_URL must start with 'mysql://'")
+# SQLAlchemy setup
+engine = create_engine(DATABASE_URL, echo=False)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
 
-    # Remove protocol
-    url = url.replace('mysql://', '')
+# Database Models
+class User(Base):
+    __tablename__ = "users"
 
-    # Split credentials and host
-    if '@' not in url:
-        raise ValueError("DATABASE_URL must contain @ separator")
+    id = Column(Integer, primary_key=True)
+    username = Column(String(255), unique=True, nullable=False, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    full_name = Column(String(255))
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+    is_active = Column(Boolean, default=True)
 
-    creds, hostdb = url.split('@', 1)
-    user, password = creds.split(':', 1)
+class Session(Base):
+    __tablename__ = "sessions"
 
-    # Split host and port/database
-    if '/' not in hostdb:
-        raise ValueError("DATABASE_URL must contain / before database name")
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    session_token = Column(String(255), unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.now)
+    expires_at = Column(DateTime)
+    is_active = Column(Boolean, default=True)
 
-    host_port, database = hostdb.rsplit('/', 1)
+class InferenceLog(Base):
+    __tablename__ = "inference_logs"
 
-    if ':' in host_port:
-        host, port = host_port.rsplit(':', 1)
-        port = int(port)
-    else:
-        host = host_port
-        port = 3306
-
-    return {
-        'host': host,
-        'port': port,
-        'user': user,
-        'password': password,
-        'database': database,
-    }
-
-DB_CONFIG = parse_database_url(DATABASE_URL)
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    image_name = Column(String(255))
+    variant = Column(String(50))
+    inference_time_ms = Column(Integer)
+    mask_quality = Column(Float)
+    created_at = Column(DateTime, default=datetime.now, index=True)
 
 class DatabaseManager:
-    """Manages database connections and user operations"""
+    """Manages database operations with PostgreSQL"""
 
     _instance = None
-    _lock = False
 
     def __init__(self):
         try:
-            self.pool = pooling.MySQLConnectionPool(
-                pool_name='assimilate_pool',
-                pool_size=5,
-                pool_reset_session=True,
-                **DB_CONFIG
-            )
-            print("✓ Database pool created successfully")
-        except mysql.connector.Error as err:
-            print(f"✗ Database connection error: {err}")
-            self.pool = None
+            # Create tables
+            Base.metadata.create_all(bind=engine)
+            print("✓ PostgreSQL database initialized")
+        except Exception as err:
+            print(f"✗ Database initialization error: {err}")
 
     @staticmethod
     def get_instance():
-        """Singleton pattern for database manager"""
+        """Singleton pattern"""
         if DatabaseManager._instance is None:
             DatabaseManager._instance = DatabaseManager()
         return DatabaseManager._instance
 
-    def get_connection(self):
-        """Get a connection from the pool"""
-        if not self.pool:
-            raise RuntimeError("Database pool not initialized")
-        return self.pool.get_connection()
-
-    def initialize_database(self):
-        """Create tables if they don't exist"""
-        try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
-
-            # Users table
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    username VARCHAR(255) UNIQUE NOT NULL,
-                    email VARCHAR(255) UNIQUE NOT NULL,
-                    password_hash VARCHAR(255) NOT NULL,
-                    full_name VARCHAR(255),
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                    is_active BOOLEAN DEFAULT TRUE,
-                    INDEX idx_username (username),
-                    INDEX idx_email (email)
-                )
-            """)
-
-            # Sessions table
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    user_id INT NOT NULL,
-                    session_token VARCHAR(255) UNIQUE NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    is_active BOOLEAN DEFAULT TRUE,
-                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-                    INDEX idx_user_id (user_id),
-                    INDEX idx_session_token (session_token)
-                )
-            """)
-
-            # Inference logs table
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS inference_logs (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    user_id INT NOT NULL,
-                    image_name VARCHAR(255),
-                    variant VARCHAR(50),
-                    inference_time_ms INT,
-                    mask_quality FLOAT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-                    INDEX idx_user_id (user_id),
-                    INDEX idx_created_at (created_at)
-                )
-            """)
-
-            conn.commit()
-            cursor.close()
-            conn.close()
-            print("✓ Database tables initialized")
-            return True
-
-        except mysql.connector.Error as err:
-            print(f"✗ Error initializing database: {err}")
-            return False
+    def get_session(self) -> Session:
+        """Get a database session"""
+        return SessionLocal()
 
     @staticmethod
     def hash_password(password: str) -> str:
@@ -174,190 +101,195 @@ class DatabaseManager:
     def create_user(self, username: str, email: str, password: str, full_name: str = "") -> Optional[Dict]:
         """Create a new user"""
         try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
-
+            db = self.get_session()
             password_hash = self.hash_password(password)
 
-            cursor.execute("""
-                INSERT INTO users (username, email, password_hash, full_name)
-                VALUES (%s, %s, %s, %s)
-            """, (username, email, password_hash, full_name))
+            user = User(
+                username=username,
+                email=email,
+                password_hash=password_hash,
+                full_name=full_name
+            )
 
-            user_id = cursor.lastrowid
-            conn.commit()
-            cursor.close()
-            conn.close()
+            db.add(user)
+            db.commit()
+            db.refresh(user)
 
-            print(f"✓ User created: {username} (ID: {user_id})")
-            return {
-                'id': user_id,
-                'username': username,
-                'email': email,
-                'full_name': full_name
+            print(f"✓ User created: {username} (ID: {user.id})")
+            result = {
+                'id': user.id,
+                'username': user.username,
+                'email': user.email,
+                'full_name': user.full_name
             }
+            db.close()
+            return result
 
-        except mysql.connector.Error as err:
+        except Exception as err:
             print(f"✗ Error creating user: {err}")
+            db.rollback()
+            db.close()
             return None
 
     def authenticate_user(self, username: str, password: str) -> Optional[Dict]:
-        """Authenticate user and return user data"""
+        """Authenticate user"""
         try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
+            db = self.get_session()
+            user = db.query(User).filter(User.username == username).first()
 
-            cursor.execute("""
-                SELECT id, username, email, full_name, password_hash, is_active
-                FROM users WHERE username = %s
-            """, (username,))
-
-            result = cursor.fetchone()
-            cursor.close()
-            conn.close()
-
-            if not result:
+            if not user:
                 return None
 
-            user_id, uname, email, full_name, password_hash, is_active = result
-
-            if not is_active:
+            if not user.is_active:
                 print(f"✗ User {username} is inactive")
+                db.close()
                 return None
 
-            if not self.verify_password(password, password_hash):
+            if not self.verify_password(password, user.password_hash):
                 print(f"✗ Invalid password for user {username}")
+                db.close()
                 return None
 
             print(f"✓ User authenticated: {username}")
-            return {
-                'id': user_id,
-                'username': uname,
-                'email': email,
-                'full_name': full_name
+            result = {
+                'id': user.id,
+                'username': user.username,
+                'email': user.email,
+                'full_name': user.full_name
             }
+            db.close()
+            return result
 
-        except mysql.connector.Error as err:
+        except Exception as err:
             print(f"✗ Error authenticating user: {err}")
+            db.close()
             return None
 
     def create_session(self, user_id: int, expires_in_hours: int = 24) -> Optional[str]:
-        """Create a new session for user"""
+        """Create a new session"""
         try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
-
+            db = self.get_session()
             session_token = secrets.token_urlsafe(32)
             expires_at = datetime.now() + timedelta(hours=expires_in_hours)
 
-            cursor.execute("""
-                INSERT INTO sessions (user_id, session_token, expires_at, is_active)
-                VALUES (%s, %s, %s, TRUE)
-            """, (user_id, session_token, expires_at))
+            session = Session(
+                user_id=user_id,
+                session_token=session_token,
+                expires_at=expires_at,
+                is_active=True
+            )
 
-            conn.commit()
-            cursor.close()
-            conn.close()
+            db.add(session)
+            db.commit()
 
             print(f"✓ Session created for user {user_id}")
+            db.close()
             return session_token
 
-        except mysql.connector.Error as err:
+        except Exception as err:
             print(f"✗ Error creating session: {err}")
+            db.rollback()
+            db.close()
             return None
 
     def verify_session(self, session_token: str) -> Optional[Dict]:
-        """Verify session token and return user data"""
+        """Verify session token"""
         try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
+            db = self.get_session()
 
-            cursor.execute("""
-                SELECT s.user_id, s.expires_at, u.username, u.email, u.full_name
-                FROM sessions s
-                JOIN users u ON s.user_id = u.id
-                WHERE s.session_token = %s AND s.is_active = TRUE
-            """, (session_token,))
+            session = db.query(Session).filter(
+                Session.session_token == session_token,
+                Session.is_active == True
+            ).first()
 
-            result = cursor.fetchone()
-            cursor.close()
-            conn.close()
-
-            if not result:
+            if not session:
+                db.close()
                 return None
-
-            user_id, expires_at, username, email, full_name = result
 
             # Check if expired
-            if datetime.now() > expires_at:
-                print(f"✗ Session expired for user {user_id}")
+            if datetime.now() > session.expires_at:
+                print(f"✗ Session expired for user {session.user_id}")
+                db.close()
                 return None
 
-            return {
-                'user_id': user_id,
-                'username': username,
-                'email': email,
-                'full_name': full_name
-            }
+            # Get user
+            user = db.query(User).filter(User.id == session.user_id).first()
+            if not user:
+                db.close()
+                return None
 
-        except mysql.connector.Error as err:
+            result = {
+                'user_id': user.id,
+                'username': user.username,
+                'email': user.email,
+                'full_name': user.full_name
+            }
+            db.close()
+            return result
+
+        except Exception as err:
             print(f"✗ Error verifying session: {err}")
+            db.close()
             return None
 
     def log_inference(self, user_id: int, image_name: str, variant: str,
                      inference_time_ms: int, mask_quality: float) -> bool:
-        """Log inference operation for user"""
+        """Log inference operation"""
         try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
+            db = self.get_session()
 
-            cursor.execute("""
-                INSERT INTO inference_logs (user_id, image_name, variant, inference_time_ms, mask_quality)
-                VALUES (%s, %s, %s, %s, %s)
-            """, (user_id, image_name, variant, inference_time_ms, mask_quality))
+            log = InferenceLog(
+                user_id=user_id,
+                image_name=image_name,
+                variant=variant,
+                inference_time_ms=inference_time_ms,
+                mask_quality=mask_quality
+            )
 
-            conn.commit()
-            cursor.close()
-            conn.close()
-
+            db.add(log)
+            db.commit()
+            db.close()
             return True
 
-        except mysql.connector.Error as err:
+        except Exception as err:
             print(f"✗ Error logging inference: {err}")
+            db.rollback()
+            db.close()
             return False
 
     def get_user_stats(self, user_id: int) -> Optional[Dict]:
         """Get user statistics"""
         try:
-            conn = self.get_connection()
-            cursor = conn.cursor()
+            db = self.get_session()
 
-            cursor.execute("""
-                SELECT
-                    COUNT(*) as total_inferences,
-                    AVG(inference_time_ms) as avg_time,
-                    AVG(mask_quality) as avg_quality,
-                    MIN(created_at) as first_inference
-                FROM inference_logs
-                WHERE user_id = %s
-            """, (user_id,))
+            logs = db.query(InferenceLog).filter(InferenceLog.user_id == user_id).all()
 
-            result = cursor.fetchone()
-            cursor.close()
-            conn.close()
-
-            if result:
+            if not logs:
+                db.close()
                 return {
-                    'total_inferences': result[0] or 0,
-                    'avg_inference_time_ms': result[1] or 0,
-                    'avg_mask_quality': result[2] or 0,
-                    'first_inference': result[3]
+                    'total_inferences': 0,
+                    'avg_inference_time_ms': 0,
+                    'avg_mask_quality': 0,
+                    'first_inference': None
                 }
 
-            return None
+            total = len(logs)
+            avg_time = sum(log.inference_time_ms for log in logs) / total
+            avg_quality = sum(log.mask_quality for log in logs) / total
+            first = min(log.created_at for log in logs)
 
-        except mysql.connector.Error as err:
+            result = {
+                'total_inferences': total,
+                'avg_inference_time_ms': int(avg_time),
+                'avg_mask_quality': avg_quality,
+                'first_inference': first
+            }
+            db.close()
+            return result
+
+        except Exception as err:
             print(f"✗ Error getting user stats: {err}")
+            db.close()
             return None
 
 

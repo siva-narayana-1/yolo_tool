@@ -8,3 +8,6 @@ opencv-python
 python-multipart
 pydantic
 httpx
+psycopg2-binary
+sqlalchemy
+email-validator
