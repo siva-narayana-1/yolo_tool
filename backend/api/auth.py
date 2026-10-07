@@ -5,11 +5,7 @@ Authentication API routes with JWT token support
 from fastapi import APIRouter, HTTPException, Depends, Header
 from pydantic import BaseModel, EmailStr
 from typing import Optional
-import os
-from dotenv import load_dotenv
 from database import db_manager
-
-load_dotenv()
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
