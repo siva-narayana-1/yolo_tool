@@ -22,7 +22,8 @@ const LoginPage = () => {
     fullName: ''
   });
 
-  const API_URL = 'http://127.0.0.1:8000/api';
+  // Get backend URL from environment or use default
+  const API_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000') + '/api';
 
   // Login handler
   const handleLogin = async (e) => {
