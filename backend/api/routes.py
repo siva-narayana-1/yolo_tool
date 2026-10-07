@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Form, Header
 from pydantic import BaseModel
 from typing import List, Optional, Union
 import os
@@ -7,16 +7,77 @@ import glob
 import cv2
 import numpy as np
 import asyncio
+import uuid
+from datetime import datetime, timedelta
 
-try:
-    from ultralytics import SAM
-    # Lazily initialized
-    sam_model = None
-except ImportError:
-    sam_model = None
-    print("Warning: ultralytics not installed. SAM inference will fail.")
+from segmentation_service import SegmentationService
 
 router = APIRouter()
+
+# Global segmentation service
+segmentation_service = SegmentationService()
+
+# User session management
+class UserSession:
+    def __init__(self, user_id: str):
+        self.user_id = user_id
+        self.created_at = datetime.now()
+        self.last_activity = datetime.now()
+        self.inferences_count = 0
+
+    def update_activity(self):
+        self.last_activity = datetime.now()
+
+class SessionManager:
+    def __init__(self, session_timeout_minutes: int = 30):
+        self.sessions = {}
+        self.session_timeout = timedelta(minutes=session_timeout_minutes)
+
+    def get_or_create_session(self, user_id: Optional[str] = None) -> str:
+        """Get existing session or create new one"""
+        if user_id is None:
+            user_id = str(uuid.uuid4())
+
+        # Cleanup expired sessions
+        self._cleanup_expired()
+
+        if user_id not in self.sessions:
+            self.sessions[user_id] = UserSession(user_id)
+
+        session = self.sessions[user_id]
+        session.update_activity()
+        return user_id
+
+    def _cleanup_expired(self):
+        """Remove expired sessions"""
+        now = datetime.now()
+        expired = [
+            uid for uid, session in self.sessions.items()
+            if now - session.last_activity > self.session_timeout
+        ]
+        for uid in expired:
+            del self.sessions[uid]
+
+    def get_session(self, user_id: str) -> Optional[UserSession]:
+        """Get session if exists"""
+        return self.sessions.get(user_id)
+
+    def get_stats(self) -> dict:
+        """Get session statistics"""
+        self._cleanup_expired()
+        return {
+            "active_sessions": len(self.sessions),
+            "sessions": {
+                uid: {
+                    "created": session.created_at.isoformat(),
+                    "last_activity": session.last_activity.isoformat(),
+                    "inferences": session.inferences_count
+                }
+                for uid, session in self.sessions.items()
+            }
+        }
+
+session_manager = SessionManager(session_timeout_minutes=60)
 
 # Default base directory is the parent directory of backend/
 DEFAULT_BASE_DIR = os.path.abspath(os.path.join(os.getcwd(), ".."))
@@ -143,6 +204,9 @@ class InferenceRequestSAM(BaseModel):
     image_name: str
     points: Optional[List[Point]] = None
     bbox: Optional[List[float]] = None # [xmin, ymin, xmax, ymax]
+    variant: str = "large"  # "large", "base", or "small"
+    return_top_k: int = 1  # Return top K masks ranked by confidence
+    user_id: Optional[str] = None  # For multi-user tracking
 
 class SaveLabelRequest(BaseModel):
     image_name: str
@@ -325,87 +389,166 @@ async def run_yolo(req: InferenceRequestYOLO):
 
 @router.post("/inference/sam")
 async def run_sam(req: InferenceRequestSAM):
-    global sam_model
-    if sam_model is None:
-        try:
-            from ultralytics import SAM
-            print("Lazy loading SAM2 Large model...")
-            # Look for sam model in backend or models folder
-            sam_candidates = [
-                os.path.join(os.getcwd(), "sam2_l.pt"),
-                os.path.join(os.getcwd(), "sam2_b.pt"),
-                os.path.join(dataset_manager.models_dir, "sam2_l.pt"),
-                "sam2_l.pt"
-            ]
-            chosen_sam = "sam2_l.pt"
-            for c in sam_candidates:
-                if os.path.exists(c):
-                    chosen_sam = c
-                    break
-            sam_model = SAM(chosen_sam)
-        except ImportError:
-            raise HTTPException(status_code=500, detail="SAM model not loaded. Please install ultralytics.")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to load SAM: {e}")
-            
-    image_path = os.path.join(dataset_manager.images_dir, req.image_name)
-    if not os.path.exists(image_path):
-        raise HTTPException(status_code=404, detail="Image not found")
-        
-    if not req.points and not req.bbox:
-        raise HTTPException(status_code=400, detail="No points or bbox provided")
-        
+    """
+    Optimized SAM2 inference with:
+    - Image preprocessing (1024px max, maintains quality)
+    - Model variant selection (large, base, small)
+    - Multi-mask ranking and selection
+    - Multi-user request queuing
+    - Post-processing (hole filling, noise removal)
+    """
     try:
-        # Read image to get dimensions
-        img = cv2.imread(image_path)
-        if img is None:
-            raise HTTPException(status_code=500, detail="Failed to read image")
-            
-        h, w = img.shape[:2]
-        
-        # Run inference
-        pixel_bbox = None
-        if req.bbox:
-            pixel_bbox = [
-                req.bbox[0] * w,
-                req.bbox[1] * h,
-                req.bbox[2] * w,
-                req.bbox[3] * h
-            ]
-            
-        pixel_points = None
-        point_labels = None
-        if req.points and len(req.points) > 0:
-            pixel_points = [[p.x * w, p.y * h] for p in req.points]
-            point_labels = [p.label for p in req.points]
+        # Initialize service if needed
+        await segmentation_service.initialize()
 
-        if pixel_bbox and pixel_points:
-            results = sam_model(image_path, bboxes=[pixel_bbox], points=[pixel_points], labels=[point_labels], verbose=False)
-        elif pixel_bbox:
-            results = sam_model(image_path, bboxes=[pixel_bbox], verbose=False)
-        elif pixel_points:
-            results = sam_model(image_path, points=[pixel_points], labels=[point_labels], verbose=False)
+        # Get or create user session
+        user_id = req.user_id or session_manager.get_or_create_session()
+
+        # Get image path
+        image_path = os.path.join(dataset_manager.images_dir, req.image_name)
+        if not os.path.exists(image_path):
+            raise HTTPException(status_code=404, detail="Image not found")
+
+        # Prepare points in correct format
+        points_data = None
+        if req.points and len(req.points) > 0:
+            points_data = [[p.x, p.y, p.label] for p in req.points]
+
+        # Run optimized inference
+        result = await segmentation_service.infer_sam(
+            image_path=image_path,
+            points=points_data,
+            bbox=req.bbox,
+            variant=req.variant,
+            return_top_k=req.return_top_k,
+            user_id=user_id
+        )
+
+        # Update user session
+        session = session_manager.get_session(user_id)
+        if session:
+            session.inferences_count += 1
+
+        # Return best result
+        if result["results"]:
+            best = result["results"][0]
+            response = {
+                "polygon": best["polygon"],
+                "confidence": best["confidence"],
+                "mask_area": best["mask_area"],
+                "alternatives": len(result["results"]) - 1,  # Other candidate masks available
+                "total_candidates": result["total_candidates"],
+                "user_id": user_id,
+                "queue_status": result["queue_status"]
+            }
+
+            # Include alternative masks if requested
+            if req.return_top_k > 1:
+                response["alternative_masks"] = [
+                    {
+                        "polygon": m["polygon"],
+                        "confidence": m["confidence"]
+                    }
+                    for m in result["results"][1:]
+                ]
+
+            return response
         else:
-            raise HTTPException(status_code=400, detail="No valid prompt provided")
-            
-        if not results or not results[0].masks:
-            raise HTTPException(status_code=500, detail="SAM failed to generate a mask")
-            
-        # Get the highest confidence mask boundary (usually index 0)
-        polygon_pixels = results[0].masks.xy[0]
-        
-        # Simplify polygon using Douglas-Peucker to reduce points
-        epsilon = 0.001 * max(w, h)
-        simplified = cv2.approxPolyDP(np.array(polygon_pixels), epsilon, True)
-        if simplified is not None and len(simplified) >= 3:
-            simplified = simplified.reshape(-1, 2)
-        else:
-            simplified = polygon_pixels # Fallback
-            
-        # Convert back to normalized coordinates [0, 1]
-        normalized_poly = [[float(pt[0]/w), float(pt[1]/h)] for pt in simplified]
-        
-        return {"polygon": normalized_poly}
+            raise HTTPException(status_code=500, detail="SAM failed to generate masks")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.post("/user/session")
+async def create_user_session():
+    """Create or get a new user session"""
+    try:
+        user_id = session_manager.get_or_create_session()
+        session = session_manager.get_session(user_id)
+        return {
+            "status": "success",
+            "user_id": user_id,
+            "created_at": session.created_at.isoformat() if session else None
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/user/session/{user_id}")
+async def get_user_session(user_id: str):
+    """Get user session information"""
+    try:
+        session = session_manager.get_session(user_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="User session not found")
+
+        return {
+            "user_id": user_id,
+            "created_at": session.created_at.isoformat(),
+            "last_activity": session.last_activity.isoformat(),
+            "inferences_count": session.inferences_count
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/stats/sessions")
+async def get_sessions_stats():
+    """Get all active user sessions and statistics"""
+    try:
+        stats = session_manager.get_stats()
+        return {
+            "status": "success",
+            "active_sessions": stats["active_sessions"],
+            "sessions": stats["sessions"]
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/stats/inference")
+async def get_inference_stats():
+    """Get segmentation service statistics"""
+    try:
+        stats = segmentation_service.get_stats()
+        return {
+            "status": "success",
+            "active_requests": stats["active_requests"],
+            "pending_requests": stats["pending_requests"],
+            "cached_models": stats["cached_models"]
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/stats/all")
+async def get_all_stats():
+    """Get comprehensive statistics"""
+    try:
+        session_stats = session_manager.get_stats()
+        inference_stats = segmentation_service.get_stats()
+
+        return {
+            "status": "success",
+            "sessions": {
+                "active": session_stats["active_sessions"],
+                "details": session_stats["sessions"]
+            },
+            "inference": {
+                "active_requests": inference_stats["active_requests"],
+                "pending_requests": inference_stats["pending_requests"],
+                "cached_models": inference_stats["cached_models"]
+            }
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.post("/memory/clear")
+async def clear_model_memory():
+    """Clear cached models to free GPU/CPU memory"""
+    try:
+        segmentation_service.clear_models()
+        return {"status": "success", "message": "Cached models cleared"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
