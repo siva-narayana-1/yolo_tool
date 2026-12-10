@@ -1,29 +1,39 @@
-// Curated high-contrast, vibrant colors tailored for dark-mode computer vision annotation
+// Light, distinct colors for segmentation masks
 export const PRESET_COLORS = [
-  '#ef4444', // 0: Red
-  '#3b82f6', // 1: Blue
-  '#10b981', // 2: Emerald Green
-  '#f59e0b', // 3: Amber / Yellow-Gold
-  '#8b5cf6', // 4: Purple / Violet
-  '#ec4899', // 5: Pink
-  '#06b6d4', // 6: Cyan
-  '#f97316', // 7: Orange
-  '#84cc16', // 8: Lime
-  '#14b8a6', // 9: Teal
-  '#a855f7', // 10: Bright Purple
-  '#e11d48', // 11: Rose
-  '#6366f1', // 12: Indigo
-  '#d946ef', // 13: Fuchsia
-  '#0284c7', // 14: Sky Blue
-  '#22c55e', // 15: Bright Green
-  '#eab308', // 16: Yellow
-  '#f43f5e', // 17: Crimson
-  '#64748b', // 18: Slate
-  '#a3e635', // 19: Electric Lime
+  '#ff8a8a', // 0: Light Red
+  '#8ab8ff', // 1: Light Blue
+  '#6ee7b7', // 2: Mint
+  '#ffd166', // 3: Light Amber
+  '#c4a7ff', // 4: Lavender
+  '#ff9ed2', // 5: Light Pink
+  '#67e8f9', // 6: Light Cyan
+  '#ffb07a', // 7: Peach
+  '#bef264', // 8: Light Lime
+  '#5eead4', // 9: Light Teal
+  '#e0a3ff', // 10: Light Purple
+  '#ff9aae', // 11: Light Rose
+  '#a5b4fc', // 12: Periwinkle
+  '#f5a8ff', // 13: Light Fuchsia
+  '#7dd3fc', // 14: Sky Blue
+  '#86efac', // 15: Light Green
+  '#fde047', // 16: Light Yellow
+  '#fda4af', // 17: Blush
+  '#cbd5e1', // 18: Light Slate
+  '#d9f99d', // 19: Pale Lime
 ];
 
+function hslToHex(h, s, l) {
+  const a = s * Math.min(l, 1 - l);
+  const channel = (n) => {
+    const k = (n + h / 30) % 12;
+    const value = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(value * 255).toString(16).padStart(2, '0');
+  };
+  return `#${channel(0)}${channel(8)}${channel(4)}`;
+}
+
 /**
- * Automatically assigns a visually distinct, vibrant color for a class index.
+ * Automatically assigns a visually distinct, light color for a class index.
  * Uses curated palette for first items, then golden ratio HSL distribution.
  */
 export function getColorForIndex(index) {
@@ -33,7 +43,8 @@ export function getColorForIndex(index) {
   // Golden ratio hue calculation ensures maximally distributed distinguishable colors
   const goldenRatio = 0.618033988749895;
   const hue = Math.round(((index * goldenRatio) % 1) * 360);
-  return `hsl(${hue}, 85%, 55%)`;
+  // Must be 6-digit hex: the canvas appends an alpha suffix for the mask fill.
+  return hslToHex(hue, 0.9, 0.75);
 }
 
 /**

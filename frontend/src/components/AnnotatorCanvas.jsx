@@ -47,7 +47,7 @@ function rdp(points, epsilon) {
     }
 }
 
-function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox, onSamPoint, onManualDraw, onDeleteShape, classes = [], selectedClassId = 0, selectedShapeIndex, setSelectedShapeIndex, updateShapePoints, updateShapePointsLocal }) {
+function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox, onSamPoint, onManualDraw, onDeleteShape, classes = [], selectedClassId = 0, selectedShapeIndex, setSelectedShapeIndex, updateShapePoints, updateShapePointsLocal, highlighted = [], onToggleMark }) {
   const [image] = useImage(imageUrl);
   const stageRef = useRef(null);
   const containerRef = useRef(null);
@@ -91,6 +91,8 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
   // Handle Keyboard shortcuts for drawing
   useEffect(() => {
     const handleKeyDown = (e) => {
+      // Typing in a form field must not edit the polygon being drawn.
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       if (activeTool === 'polygon') {
         if (e.key === 'Enter') {
             console.log("Enter pressed. draftPolygon length:", draftPolygon.length);
@@ -102,6 +104,11 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
             } else {
                 console.log("Not enough points to finish polygon.");
             }
+        } else if (draftPolygon.length > 0 && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+            // While drawing, Ctrl+Z removes the last point and must not also restore a deleted shape.
+            e.preventDefault();
+            e.stopPropagation();
+            setDraftPolygon(prev => prev.slice(0, -1));
         } else if (e.key === 'Backspace' || e.key === 'Delete' || e.key === 'z') {
             // Undo last point
             setDraftPolygon(prev => {
@@ -111,8 +118,9 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
         }
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    // Capture phase so this runs before the app-wide shortcuts.
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [activeTool, draftPolygon, onManualDraw]);
 
   let scale = 1;
@@ -373,7 +381,7 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
                 points={flatPoints}
                 closed={true}
                 stroke={getClassColor(poly.classId)}
-                strokeWidth={3}
+                strokeWidth={highlighted.includes(idx) ? 6 : 3}
                 fill={`${getClassColor(poly.classId)}80`}
                 onContextMenu={(e) => {
                     e.cancelBubble = true; 
@@ -385,7 +393,8 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
                 onClick={(e) => {
                     if (activeTool === 'select' && setSelectedShapeIndex) {
                         e.cancelBubble = true;
-                        setSelectedShapeIndex(idx);
+                        if (e.evt.shiftKey && onToggleMark) onToggleMark(idx);
+                        else setSelectedShapeIndex(idx);
                     }
                 }}
               />
@@ -435,8 +444,8 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
           })}
 
           {/* Draft Rectangle */}
-          {draftRect && (
-            <Rect 
+          {image && draftRect && (
+            <Rect
               x={toScreenXY(Math.min(draftRect.startX, draftRect.endX), 0)[0]}
               y={toScreenXY(0, Math.min(draftRect.startY, draftRect.endY))[1]}
               width={Math.abs(draftRect.endX - draftRect.startX) * image.width * scale}
@@ -449,7 +458,7 @@ function AnnotatorCanvas({ imageUrl, polygons, activeTool, samSession, onSamBox,
           )}
 
           {/* SAM Session Box & Points & Mask */}
-          {samSession && (
+          {image && samSession && (
             <>
               {samSession.currentMask && (
                 <Line

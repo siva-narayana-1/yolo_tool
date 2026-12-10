@@ -4,7 +4,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from api.routes import router as api_router, dataset_manager, segmentation_service
 from api.auth import router as auth_router
-from database import db_manager
 import os
 
 app = FastAPI(title="Assimilate Vision Backend - Optimized Multi-User with Auth")
@@ -52,17 +51,6 @@ async def startup_event():
     print("\n" + "="*60)
     print("Assimilate Vision Backend - Startup")
     print("="*60)
-
-    # Initialize database
-    print("\nInitializing database...")
-    try:
-        if db_manager.pool:
-            db_manager.initialize_database()
-            print("✓ Database ready")
-        else:
-            print("⚠ Database connection failed - some features disabled")
-    except Exception as e:
-        print(f"⚠ Database init error: {e}")
 
     # Initialize segmentation service
     print("\nInitializing segmentation service...")

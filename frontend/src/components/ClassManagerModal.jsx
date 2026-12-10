@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { Tag, Plus, Trash2, Sparkles, X, Check, RefreshCw, Palette, Layers, AlertCircle, FileText } from 'lucide-react';
 import { getColorForIndex, getHotkeyForIndex, formatClassesFromNames } from '../utils/colors';
+import { confirmDialog } from './Toaster';
 
 const API_BASE = 'http://127.0.0.1:8000/api';
 
@@ -180,10 +181,13 @@ function ClassManagerModal({ isOpen, onClose, currentClasses, onClassesUpdated }
   };
 
   // Clear all classes
-  const handleClearAll = () => {
-    if (window.confirm("Are you sure you want to remove all classes?")) {
-      syncClassesToBackend([]);
-    }
+  const handleClearAll = async () => {
+    const ok = await confirmDialog('This removes every class from classes.txt for this dataset.', {
+      title: 'Remove all classes?',
+      confirmText: 'Remove all',
+      danger: true,
+    });
+    if (ok) syncClassesToBackend([]);
   };
 
   return (

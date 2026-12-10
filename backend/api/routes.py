@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from segmentation_service import SegmentationService
+from label_groups import write_labels, remove_labels, expand_groups
 
 router = APIRouter()
 
@@ -81,6 +82,8 @@ session_manager = SessionManager(session_timeout_minutes=60)
 
 # Default base directory is the parent directory of backend/
 DEFAULT_BASE_DIR = os.path.abspath(os.path.join(os.getcwd(), ".."))
+# Remembers the attached dataset folder across backend restarts.
+LAST_DATASET_FILE = os.path.join(DEFAULT_BASE_DIR, "backend", ".last_dataset")
 
 class DatasetManager:
     def __init__(self, base_dir: str):
@@ -137,6 +140,21 @@ class DatasetManager:
             os.makedirs(labels_path, exist_ok=True)
             self.labels_dir = labels_path
 
+        try:
+            with open(LAST_DATASET_FILE, "w", encoding="utf-8") as f:
+                f.write(target_dir)
+        except OSError as e:
+            print(f"Could not remember dataset folder: {e}")
+
+    def restore_location(self):
+        try:
+            with open(LAST_DATASET_FILE, "r", encoding="utf-8") as f:
+                self.set_location(f.read())
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            print(f"Could not reopen last dataset folder: {e}")
+
     def get_classes_file(self) -> str:
         # Check if classes.txt exists in dataset_dir or in labels_dir or in parent
         candidates = [
@@ -190,6 +208,7 @@ class DatasetManager:
         return images, annotated
 
 dataset_manager = DatasetManager(DEFAULT_BASE_DIR)
+dataset_manager.restore_location()
 
 # Pydantic models
 class Point(BaseModel):
@@ -338,6 +357,35 @@ async def save_classes(req: SaveClassesRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.delete("/images/{image_name}")
+async def delete_image(image_name: str):
+    """Move an image and its labels into <dataset>/deleted so it can be recovered."""
+    if os.path.basename(image_name) != image_name:
+        raise HTTPException(status_code=400, detail="Invalid image name")
+    image_path = os.path.join(dataset_manager.images_dir, image_name)
+    if not os.path.isfile(image_path):
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    stem = os.path.splitext(image_name)[0]
+    trash = os.path.join(dataset_manager.dataset_dir, "deleted")
+    moves = [
+        (image_path, os.path.join(trash, "images", image_name)),
+        (os.path.join(dataset_manager.labels_dir, stem + ".txt"),
+         os.path.join(trash, "labels", stem + ".txt")),
+        (os.path.join(dataset_manager.labels_dir, ".groups", stem + ".json"),
+         os.path.join(trash, "labels", ".groups", stem + ".json")),
+    ]
+    moves = [(src, dst) for src, dst in moves if os.path.isfile(src)]
+    if any(os.path.exists(dst) for _, dst in moves):
+        raise HTTPException(status_code=409, detail="A file with this name is already in the deleted folder")
+    try:
+        for src, dst in moves:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"status": "success"}
 
 @router.post("/upload_image")
 async def upload_image(file: UploadFile = File(...)):
@@ -586,11 +634,13 @@ async def get_labels(image_name: str):
         
     try:
         labels = []
+        lines = []
         with open(label_path, "r") as f:
             for line in f:
                 parts = line.strip().split()
                 if not parts:
                     continue
+                lines.append(line.strip())
                 class_id = int(parts[0])
                 coords = [float(x) for x in parts[1:]]
                 
@@ -604,7 +654,7 @@ async def get_labels(image_name: str):
                     "classId": class_id,
                     "points": points
                 })
-        return {"labels": labels}
+        return {"labels": expand_groups(label_path, lines, labels)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -630,14 +680,10 @@ async def save_all_labels(req: SaveAllLabelsRequest):
     try:
         # If the polygons list is empty, delete the file to keep directory clean
         if not req.polygons:
-            if os.path.exists(label_path):
-                os.remove(label_path)
+            remove_labels(label_path)
             return {"status": "success"}
 
-        with open(label_path, "w") as f:
-            for poly in req.polygons:
-                coords_str = " ".join([f"{pt[0]:.6f} {pt[1]:.6f}" for pt in poly["points"]])
-                f.write(f"{poly['classId']} {coords_str}\n")
+        write_labels(label_path, req.polygons)
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

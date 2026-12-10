@@ -18,14 +18,19 @@ import {
   Plus,
   Sparkles,
   Settings2,
-  HardDrive
+  HardDrive,
+  LogOut,
+  Copy
 } from 'lucide-react';
 import AnnotatorCanvas from './components/AnnotatorCanvas';
+import BrandLogo from './components/BrandLogo';
+import { notify, confirmDialog } from './components/Toaster';
 import DatasetAttachModal from './components/DatasetAttachModal';
 import ClassManagerModal from './components/ClassManagerModal';
 import { getColorForIndex, getHotkeyForIndex, formatClassesFromNames } from './utils/colors';
 
 const API_BASE = 'http://127.0.0.1:8000/api';
+const LAST_IMAGE_KEY = 'segtool.lastImage';
 
 const DEFAULT_FALLBACK_CLASSES = [
   { id: 0, name: 'Plastic', color: '#ef4444', hotkey: '1' },
@@ -41,7 +46,7 @@ function getFolderBasename(pathStr) {
   return parts.length > 0 ? parts[parts.length - 1] : pathStr;
 }
 
-function App() {
+function App({ user, onLogout }) {
   const [images, setImages] = useState([]);
   const [annotatedImages, setAnnotatedImages] = useState([]);
   const [currentImageIndex, setCurrentImageIndex] = useState(-1);
@@ -60,10 +65,16 @@ function App() {
   const [draftPolygon, setDraftPolygon] = useState(null);
   const [selectedShapeIndex, setSelectedShapeIndex] = useState(null);
   const [samSession, setSamSession] = useState(null);
+  // Shapes picked with Shift+click, waiting to be grouped.
+  const [markedShapes, setMarkedShapes] = useState([]);
   
   const [loading, setLoading] = useState(false);
 
   const modelInputRef = useRef(null);
+  // Bumped on every SAM request and image change so late responses can be discarded.
+  const samRequestRef = useRef(0);
+  // Deleted shapes of the current image, newest last, for Ctrl+Z.
+  const deletedRef = useRef([]);
 
   useEffect(() => {
     fetchDataset();
@@ -88,7 +99,12 @@ function App() {
       }
 
       setCurrentImageIndex((prev) => {
-        if (prev < 0 && res.data.images && res.data.images.length > 0) return 0;
+        if (prev < 0 && res.data.images && res.data.images.length > 0) {
+          // Reopen the image that was on screen before the refresh.
+          let last = null;
+          try { last = localStorage.getItem(LAST_IMAGE_KEY); } catch { /* storage unavailable */ }
+          return Math.max(0, res.data.images.indexOf(last));
+        }
         if (prev >= res.data.images?.length && res.data.images?.length > 0) return res.data.images.length - 1;
         return prev;
       });
@@ -113,6 +129,8 @@ function App() {
     setDraftPolygon(null);
     setSamSession(null);
     setSelectedShapeIndex(null);
+    deletedRef.current = [];
+    setMarkedShapes([]);
   };
 
   const handleClassesUpdated = (newClasses) => {
@@ -135,6 +153,18 @@ function App() {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (!e.repeat) undoDelete();
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'g' && !e.ctrlKey && !e.metaKey) {
+        if (e.shiftKey) ungroupShapes();
+        else groupShapes();
+        return;
+      }
+
       if (e.key === 'a' || e.key === 'A') {
         setCurrentImageIndex(prev => Math.max(0, prev - 1));
       } else if (e.key === 'd' || e.key === 'D') {
@@ -153,9 +183,13 @@ function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [classes, images.length, draftPolygon, samSession, savedPolygons, currentImageIndex]);
+  }, [classes, images.length, draftPolygon, samSession, savedPolygons, currentImageIndex, markedShapes, selectedShapeIndex]);
 
   useEffect(() => {
+    samRequestRef.current += 1;
+    deletedRef.current = [];
+    setMarkedShapes([]);
+    setLoading(false);
     setSavedPolygons([]);
     setDraftPolygon(null);
     setSelectedShapeIndex(null);
@@ -165,6 +199,70 @@ function App() {
         fetchLabels(images[currentImageIndex]);
     }
   }, [currentImageIndex]);
+
+  useEffect(() => {
+    const name = images[currentImageIndex];
+    if (!name) return;
+    try { localStorage.setItem(LAST_IMAGE_KEY, name); } catch { /* storage unavailable */ }
+  }, [images, currentImageIndex]);
+
+  const copyImageName = async () => {
+    const name = images[currentImageIndex];
+    if (!name) return;
+    try {
+      await navigator.clipboard.writeText(name);
+      notify.success('Image name copied', 1500);
+    } catch {
+      notify.error('Could not copy the image name.');
+    }
+  };
+
+  const deleteImage = async () => {
+    const name = images[currentImageIndex];
+    if (!name) return;
+    const ok = await confirmDialog(`${name} and its labels will be moved to the "deleted" folder inside your dataset.`, {
+      title: 'Delete this image?',
+      confirmText: 'Delete',
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      await axios.delete(`${API_BASE}/images/${encodeURIComponent(name)}`);
+    } catch (err) {
+      notify.error(`Failed to delete image: ${err.response?.data?.detail || err.message}`);
+      return;
+    }
+    const remaining = images.filter(img => img !== name);
+    const next = Math.min(currentImageIndex, remaining.length - 1);
+    // The index may not change, so reset and load the new image's labels here.
+    samRequestRef.current += 1;
+    deletedRef.current = [];
+    setLoading(false);
+    setSavedPolygons([]);
+    setDraftPolygon(null);
+    setSamSession(null);
+    setSelectedShapeIndex(null);
+    setMarkedShapes([]);
+    setImages(remaining);
+    setAnnotatedImages(prev => prev.filter(img => img !== name));
+    setCurrentImageIndex(next);
+    if (next === currentImageIndex && next >= 0) fetchLabels(remaining[next]);
+    notify.success('Image deleted', 2000);
+  };
+
+  const jumpToImage = (e) => {
+    e.preventDefault();
+    const input = e.target.elements.imageNumber;
+    const number = Number(input.value);
+    if (!Number.isInteger(number) || number < 1 || number > images.length) {
+      notify.warning(`Enter a number from 1 to ${images.length}.`);
+      return;
+    }
+    setCurrentImageIndex(number - 1);
+    input.value = '';
+    // Give the keyboard shortcuts back.
+    input.blur();
+  };
 
   const fetchLabels = async (imageName) => {
     try {
@@ -192,9 +290,9 @@ function App() {
         model_type: type,
         model_name: file.name
       });
-      alert(`Loaded ${type.toUpperCase()} model.`);
+      notify.success(`Loaded ${type.toUpperCase()} model: ${file.name}`);
     } catch (err) {
-      alert("Failed to upload model");
+      notify.error(`Failed to upload model: ${err.response?.data?.detail || err.message}`);
     }
   };
 
@@ -218,6 +316,7 @@ function App() {
 
   const runSam = async (bbox, points = []) => {
     if (currentImageIndex < 0) return;
+    const requestId = ++samRequestRef.current;
     setLoading(true);
     try {
       const res = await axios.post(`${API_BASE}/inference/sam`, {
@@ -225,15 +324,18 @@ function App() {
         bbox: bbox,
         points: points
       });
-      
-      setSamSession(prev => {
-          if (!prev) return null;
-          return { ...prev, currentMask: res.data.polygon };
-      });
+      if (requestId !== samRequestRef.current) return;
+
+      const polygon = res.data?.polygon;
+      if (!Array.isArray(polygon) || polygon.length < 3) return;
+      setSamSession(prev => (prev ? { ...prev, currentMask: polygon } : null));
     } catch (err) {
-      console.error(err);
+      if (requestId === samRequestRef.current) {
+        notify.error(`Segmentation failed: ${err.response?.data?.detail || err.message}`);
+      }
+    } finally {
+      if (requestId === samRequestRef.current) setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleSamBox = (bbox) => {
@@ -259,7 +361,7 @@ function App() {
 
   const saveAnnotation = async () => {
     if (!selectedClass) {
-      alert("Please select or add a class first.");
+      notify.warning("Please select or add a class first.");
       return;
     }
     let polygonToSave = null;
@@ -285,14 +387,72 @@ function App() {
       setDraftPolygon(null);
       setSamSession(null);
       setSelectedShapeIndex(updatedPolygons.length - 1);
+      notify.success('Annotation saved', 2000);
       
       const imgName = images[currentImageIndex];
       if (!annotatedImages.includes(imgName)) {
         setAnnotatedImages([...annotatedImages, imgName]);
       }
     } catch (err) {
-      alert(`Failed to save annotation: ${err.message}`);
+      notify.error(`Failed to save annotation: ${err.response?.data?.detail || err.message}`);
     }
+  };
+
+  // Indices of every shape belonging to the same object as `index`.
+  const groupMembers = (index) => {
+    const group = savedPolygons[index]?.group;
+    if (!group) return [index];
+    return savedPolygons.map((p, i) => (p.group === group ? i : -1)).filter(i => i >= 0);
+  };
+
+  const toggleMarked = (index) => {
+    if (index >= savedPolygons.length) {
+      notify.warning('Save the shape before grouping it.');
+      return;
+    }
+    setMarkedShapes(prev => (prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index]));
+  };
+
+  const saveShapes = async (shapes, failure) => {
+    try {
+      await axios.post(`${API_BASE}/save_all`, { image_name: images[currentImageIndex], polygons: shapes });
+      setSavedPolygons(shapes);
+      setMarkedShapes([]);
+      // Undo positions refer to the previous grouping.
+      deletedRef.current = [];
+      return true;
+    } catch (err) {
+      notify.error(failure);
+      return false;
+    }
+  };
+
+  const groupShapes = async () => {
+    const picked = new Set(markedShapes);
+    if (selectedShapeIndex !== null && selectedShapeIndex < savedPolygons.length) picked.add(selectedShapeIndex);
+    const members = new Set([...picked].flatMap(groupMembers));
+    if (members.size < 2) {
+      notify.warning('Shift+click two or more shapes, then press G.');
+      return;
+    }
+    if (new Set([...members].map(i => savedPolygons[i].classId)).size > 1) {
+      notify.warning('Only shapes of the same class can be grouped.');
+      return;
+    }
+    const group = `g${Date.now()}`;
+    const shapes = savedPolygons.map((p, i) => (members.has(i) ? { ...p, group } : p));
+    if (await saveShapes(shapes, 'Failed to group shapes.')) notify.success('Grouped as one object', 2000);
+  };
+
+  const ungroupShapes = async () => {
+    const group = savedPolygons[selectedShapeIndex]?.group;
+    if (!group) return;
+    const shapes = savedPolygons.map(p => {
+      if (p.group !== group) return p;
+      const { group: _removed, ...rest } = p;
+      return rest;
+    });
+    if (await saveShapes(shapes, 'Failed to ungroup shapes.')) notify.success('Ungrouped', 2000);
   };
 
   const handleDeleteShape = async (indexToDelete) => {
@@ -300,20 +460,54 @@ function App() {
     const isSaved = indexToDelete < savedPolygons.length;
     
     if (isSaved) {
-        const newSavedPolygons = savedPolygons.filter((_, idx) => idx !== indexToDelete);
+        const members = groupMembers(indexToDelete);
+        const newSavedPolygons = savedPolygons.filter((_, idx) => !members.includes(idx));
         try {
             await axios.post(`${API_BASE}/save_all`, {
                 image_name: images[currentImageIndex],
                 polygons: newSavedPolygons
             });
+            deletedRef.current.push({ items: members.map(i => ({ shape: savedPolygons[i], index: i })), isDraft: false });
             setSavedPolygons(newSavedPolygons);
-            if (selectedShapeIndex === indexToDelete) setSelectedShapeIndex(null);
-            else if (selectedShapeIndex > indexToDelete) setSelectedShapeIndex(selectedShapeIndex - 1);
+            setSelectedShapeIndex(null);
+            setMarkedShapes([]);
         } catch (err) {
-            alert("Failed to delete shape.");
+            notify.error("Failed to delete shape.");
         }
-    } else {
+    } else if (draftPolygon) {
+        deletedRef.current.push({ shape: draftPolygon, isDraft: true });
         setDraftPolygon(null);
+    }
+  };
+
+  const undoDelete = async () => {
+    const last = deletedRef.current.pop();
+    if (!last) return;
+
+    if (last.isDraft) {
+      // Don't overwrite a newer unsaved shape.
+      if (draftPolygon) {
+        deletedRef.current.push(last);
+        notify.warning('Save or delete the current unsaved shape first.');
+        return;
+      }
+      setDraftPolygon(last.shape);
+      setSelectedShapeIndex(savedPolygons.length);
+      return;
+    }
+
+    const restored = [...savedPolygons];
+    last.items.forEach(({ shape, index }) => restored.splice(index, 0, shape));
+    const imageName = images[currentImageIndex];
+    try {
+      await axios.post(`${API_BASE}/save_all`, { image_name: imageName, polygons: restored });
+      setSavedPolygons(restored);
+      setSelectedShapeIndex(last.items[0].index);
+      setMarkedShapes([]);
+      setAnnotatedImages(prev => (prev.includes(imageName) ? prev : [...prev, imageName]));
+    } catch (err) {
+      deletedRef.current.push(last);
+      notify.error('Failed to restore shape.');
     }
   };
 
@@ -322,7 +516,7 @@ function App() {
         setDraftPolygon({ ...draftPolygon, classId: newClassId });
     } else {
         const newSaved = [...savedPolygons];
-        newSaved[index].classId = newClassId;
+        groupMembers(index).forEach(i => { newSaved[i].classId = newClassId; });
         try {
             await axios.post(`${API_BASE}/save_all`, {
                 image_name: images[currentImageIndex],
@@ -330,7 +524,7 @@ function App() {
             });
             setSavedPolygons(newSaved);
         } catch (err) {
-            alert("Failed to update class.");
+            notify.error("Failed to update class.");
         }
     }
   };
@@ -348,7 +542,7 @@ function App() {
             });
             setSavedPolygons(newSaved);
         } catch (err) {
-            alert("Failed to update points.");
+            notify.error("Failed to update points.");
         }
     }
   };
@@ -365,6 +559,16 @@ function App() {
 
   const allPolygons = [...savedPolygons];
   if (draftPolygon) allPolygons.push(draftPolygon);
+
+  // One sidebar row per object: grouped shapes share the row of their first part.
+  const objectRows = allPolygons
+    .map((poly, idx) => ({ poly, idx }))
+    .filter(({ poly, idx }) => !poly.group || allPolygons.findIndex(p => p.group === poly.group) === idx);
+  const selectedGroup = allPolygons[selectedShapeIndex]?.group;
+  const highlighted = [
+    ...markedShapes,
+    ...(selectedGroup ? groupMembers(selectedShapeIndex) : [])
+  ];
 
   return (
     <div className="cvat-app">
@@ -392,7 +596,7 @@ function App() {
       {/* TOP HEADER */}
       <header className="cvat-header">
         <div className="header-brand">
-          <BoxSelect size={18} color="var(--accent-blue)" />
+          <BrandLogo size={24} />
           <span>Assimilate Vision</span>
         </div>
 
@@ -406,6 +610,25 @@ function App() {
           <button className="nav-btn" onClick={() => setCurrentImageIndex(prev => Math.min(images.length - 1, prev + 1))} disabled={currentImageIndex >= images.length - 1 || images.length === 0}>
             <ChevronRight size={16} />
           </button>
+          <button type="button" className="nav-btn" onClick={copyImageName} disabled={currentImageIndex < 0 || images.length === 0} title="Copy image name">
+            <Copy size={14} />
+          </button>
+          <button type="button" className="nav-btn" onClick={deleteImage} disabled={currentImageIndex < 0 || images.length === 0} title="Delete this image">
+            <Trash2 size={14} />
+          </button>
+          <form onSubmit={jumpToImage} noValidate>
+            <input
+              name="imageNumber"
+              type="number"
+              min="1"
+              max={images.length}
+              className="form-input"
+              style={{ width: 90, padding: '3px 8px' }}
+              placeholder="Go to #"
+              title="Type an image number and press Enter"
+              disabled={images.length === 0}
+            />
+          </form>
         </div>
 
         <div className="header-actions">
@@ -448,6 +671,17 @@ function App() {
            >
               <Save size={15} /> Save (S)
            </button>
+
+           {user && (
+             <button
+               type="button"
+               className="secondary-btn"
+               onClick={onLogout}
+               title={`Signed in as ${user.username}`}
+             >
+               <LogOut size={14} /> {user.username}
+             </button>
+           )}
         </div>
       </header>
 
@@ -495,6 +729,8 @@ function App() {
             onSamPoint={handleSamPoint}
             onManualDraw={handleManualDraw}
             onDeleteShape={handleDeleteShape}
+            highlighted={highlighted}
+            onToggleMark={toggleMarked}
             classes={classes}
             selectedClassId={selectedClass ? selectedClass.id : 0}
             selectedShapeIndex={selectedShapeIndex}
@@ -612,18 +848,26 @@ function App() {
         <div className="sidebar-section flex-1" style={{maxHeight: '40%'}}>
           <div className="section-header">
             <span>Objects</span>
-            <span className="count-badge">{allPolygons.length}</span>
+            <span className="count-badge">{objectRows.length}</span>
           </div>
           <div className="section-content">
               {allPolygons.length === 0 && <div style={{color: 'var(--text-muted)', fontSize: '11px', textAlign: 'center', padding: '12px 0'}}>No objects annotated on this image.</div>}
-              {allPolygons.map((poly, idx) => {
+              {savedPolygons.length > 1 && (
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button type="button" className="subtle-btn" onClick={groupShapes} title="Shift+click shapes, then press G">Group (G)</button>
+                  <button type="button" className="subtle-btn" onClick={ungroupShapes} disabled={!selectedGroup} title="Shift+G">Ungroup</button>
+                </div>
+              )}
+              {objectRows.map(({ poly, idx }) => {
+                const parts = poly.group ? allPolygons.filter(p => p.group === poly.group).length : 1;
+                const isSelected = selectedShapeIndex === idx || (poly.group && poly.group === selectedGroup);
                 const shapeClass = classes.find(c => c.id === poly.classId);
                 const shapeColor = shapeClass ? shapeClass.color : '#ffffff';
                 return (
                   <div 
                       key={idx} 
-                      className={`anno-item ${selectedShapeIndex === idx ? 'selected' : ''} ${idx === savedPolygons.length ? 'draft' : ''}`} 
-                      onClick={() => setSelectedShapeIndex(idx)}
+                      className={`anno-item ${isSelected || markedShapes.includes(idx) ? 'selected' : ''} ${idx === savedPolygons.length ? 'draft' : ''}`} 
+                      onClick={(e) => (e.shiftKey ? toggleMarked(idx) : setSelectedShapeIndex(idx))}
                   >
                       <div className="anno-color-box" style={{backgroundColor: shapeColor}}></div>
                       <select 
@@ -633,6 +877,7 @@ function App() {
                       >
                           {classes.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                       </select>
+                      {parts > 1 && <span className="count-badge" title={`${parts} parts grouped as one object`}>×{parts}</span>}
                       <button className="anno-action-btn" onClick={(e) => { e.stopPropagation(); handleDeleteShape(idx); }} title="Delete shape">
                           <Trash2 size={13} />
                       </button>

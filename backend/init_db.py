@@ -1,99 +1,87 @@
-#!/usr/bin/env python
 """
-Database initialization script for PostgreSQL.
-Run this once to create all tables.
+Create the PostgreSQL database (if missing), all tables, and a default admin user
+when the users table is empty.
+
+Default admin comes from .env: DEFAULT_ADMIN_USERNAME, DEFAULT_ADMIN_EMAIL, DEFAULT_ADMIN_PASSWORD.
+If DEFAULT_ADMIN_PASSWORD is not set, a random password is generated and printed once.
 
 Usage:
     python init_db.py
+    python init_db.py --create-user <username> <email> <password> [full name]
 """
 
 import os
+import secrets
 import sys
-from database import Base, engine, db_manager
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, text, inspect
+from sqlalchemy.engine import make_url
 
-def init_database():
-    """Initialize database - create all tables"""
-    print("\n" + "="*60)
-    print("Database Initialization")
-    print("="*60)
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
-    try:
-        # Create all tables
-        print("\n📝 Creating database tables...")
-        Base.metadata.create_all(bind=engine)
-        print("✓ Tables created successfully!")
 
-        # List created tables
-        print("\n📊 Database tables:")
-        inspector_result = engine.inspect(engine)
-        tables = inspector_result.get_table_names()
-
-        if tables:
-            for table in tables:
-                print(f"   ✓ {table}")
+def ensure_database_exists():
+    url = make_url(os.environ['DATABASE_URL']).set(drivername='postgresql+psycopg')
+    db_name = url.database
+    admin_engine = create_engine(url.set(database='postgres'), isolation_level='AUTOCOMMIT')
+    with admin_engine.connect() as conn:
+        exists = conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": db_name}).scalar()
+        if exists:
+            print(f"Database '{db_name}' already exists")
         else:
-            print("   (no tables found)")
-
-        print("\n✅ Database initialization complete!")
-        print("\nYou can now:")
-        print("  1. Run: python main.py")
-        print("  2. Open: http://127.0.0.1:8000")
-        print("  3. Register new user via login page")
-        print("="*60 + "\n")
-
-        return True
-
-    except Exception as e:
-        print(f"\n❌ Error initializing database: {e}")
-        print("\nTroubleshooting:")
-        print("  1. Check DATABASE_URL in .env")
-        print("  2. Verify PostgreSQL is running")
-        print("  3. Verify database exists and user has permissions")
-        print("\nExample .env:")
-        print("  DATABASE_URL=postgresql://user:password@localhost:5432/database")
-        print("="*60 + "\n")
-        return False
+            conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+            print(f"Created database '{db_name}'")
+    admin_engine.dispose()
 
 
-def create_test_user():
-    """Create a test user for development"""
-    print("\n📝 Creating test user...")
-
+def create_default_admin(db_manager, SessionLocal, User):
+    db = SessionLocal()
     try:
-        user = db_manager.create_user(
-            username="testuser",
-            email="test@example.com",
-            password="testpassword123",
-            full_name="Test User"
-        )
+        has_users = db.query(User.id).first() is not None
+    finally:
+        db.close()
+    if has_users:
+        print("Users already exist; skipping default admin")
+        return
 
-        if user:
-            print(f"✓ Test user created!")
-            print(f"  Username: testuser")
-            print(f"  Password: testpassword123")
-            print(f"  Email: test@example.com")
-            return True
-        else:
-            print("⚠ Test user already exists or error occurred")
-            return False
+    username = os.getenv('DEFAULT_ADMIN_USERNAME', 'admin')
+    email = os.getenv('DEFAULT_ADMIN_EMAIL', 'admin@assimilate.local')
+    password = os.getenv('DEFAULT_ADMIN_PASSWORD')
+    generated = not password
+    if generated:
+        password = secrets.token_urlsafe(12)
 
-    except Exception as e:
-        print(f"❌ Error creating test user: {e}")
-        return False
+    if not db_manager.create_user(username, email, password, 'Administrator'):
+        sys.exit("Failed to create default admin user")
+
+    print("\nDefault admin created")
+    print(f"  username: {username}")
+    print(f"  email:    {email}")
+    if generated:
+        print(f"  password: {password}   <- generated; save it now, it won't be shown again")
+    else:
+        print("  password: (from DEFAULT_ADMIN_PASSWORD in .env)")
+    print("  Change this password after first login.\n")
+
+
+def main():
+    ensure_database_exists()
+
+    # Imported after the database exists, since importing it connects and creates tables.
+    from database import Base, engine, db_manager, SessionLocal, User
+    Base.metadata.create_all(bind=engine)
+    print("Tables:", ", ".join(inspect(engine).get_table_names()))
+
+    create_default_admin(db_manager, SessionLocal, User)
+
+    if len(sys.argv) >= 5 and sys.argv[1] == '--create-user':
+        username, email, password = sys.argv[2], sys.argv[3], sys.argv[4]
+        full_name = " ".join(sys.argv[5:])
+        user = db_manager.create_user(username, email, password, full_name)
+        if not user:
+            sys.exit("User not created (username or email may already exist)")
+        print(f"Created user '{username}' with id {user['id']}")
 
 
 if __name__ == "__main__":
-    print("\n🚀 Assimilate Vision - Database Initialization\n")
-
-    # Initialize database
-    success = init_database()
-
-    if success:
-        # Ask to create test user
-        if len(sys.argv) > 1 and sys.argv[1] == "--with-test-user":
-            create_test_user()
-        else:
-            print("💡 To create a test user, run:")
-            print("   python init_db.py --with-test-user")
-
-    sys.exit(0 if success else 1)
+    main()

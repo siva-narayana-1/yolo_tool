@@ -48,7 +48,7 @@ def get_current_user(authorization: Optional[str] = Header(None)):
     if not user_data:
         raise HTTPException(status_code=401, detail="Invalid or expired session token")
 
-    return user_data
+    return {**user_data, "token": token}
 
 
 # ============ Authentication Endpoints ============
@@ -123,8 +123,7 @@ async def login_user(req: UserLoginRequest):
 async def logout_user(current_user: dict = Depends(get_current_user)):
     """Logout user (invalidate session)"""
     try:
-        # In a real app, you'd mark the session as inactive
-        # For now, just return success
+        db_manager.invalidate_session(current_user["token"])
         return {
             "status": "success",
             "message": f"User {current_user['username']} logged out",

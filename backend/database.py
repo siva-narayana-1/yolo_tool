@@ -4,22 +4,26 @@ Handles PostgreSQL connections with SQLAlchemy ORM.
 """
 
 import os
-from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime, Float
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime, Float, or_, func
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timedelta
 import hashlib
 import secrets
 from typing import Optional, Dict
 
-# Get DATABASE_URL from environment
-DATABASE_URL = os.getenv(
-    'DATABASE_URL',
-    'postgresql://user:password@localhost:5432/assimilate_seg'
-)
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
-# SQLAlchemy setup
-engine = create_engine(DATABASE_URL, echo=False)
+DATABASE_URL = os.getenv('DATABASE_URL')
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not set. Copy backend/.env.example to backend/.env and fill it in.")
+
+# Use the psycopg v3 driver explicitly so a plain postgresql:// URL works.
+if DATABASE_URL.startswith('postgresql://'):
+    DATABASE_URL = 'postgresql+psycopg://' + DATABASE_URL[len('postgresql://'):]
+
+engine = create_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -36,7 +40,7 @@ class User(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
     is_active = Column(Boolean, default=True)
 
-class Session(Base):
+class UserSession(Base):
     __tablename__ = "sessions"
 
     id = Column(Integer, primary_key=True)
@@ -77,7 +81,7 @@ class DatabaseManager:
             DatabaseManager._instance = DatabaseManager()
         return DatabaseManager._instance
 
-    def get_session(self) -> Session:
+    def get_session(self):
         """Get a database session"""
         return SessionLocal()
 
@@ -135,7 +139,9 @@ class DatabaseManager:
         """Authenticate user"""
         try:
             db = self.get_session()
-            user = db.query(User).filter(User.username == username).first()
+            user = db.query(User).filter(
+                or_(User.username == username, func.lower(User.email) == username.lower())
+            ).first()
 
             if not user:
                 return None
@@ -172,7 +178,7 @@ class DatabaseManager:
             session_token = secrets.token_urlsafe(32)
             expires_at = datetime.now() + timedelta(hours=expires_in_hours)
 
-            session = Session(
+            session = UserSession(
                 user_id=user_id,
                 session_token=session_token,
                 expires_at=expires_at,
@@ -192,14 +198,22 @@ class DatabaseManager:
             db.close()
             return None
 
+    def invalidate_session(self, session_token: str) -> None:
+        db = self.get_session()
+        try:
+            db.query(UserSession).filter(UserSession.session_token == session_token).update({"is_active": False})
+            db.commit()
+        finally:
+            db.close()
+
     def verify_session(self, session_token: str) -> Optional[Dict]:
         """Verify session token"""
         try:
             db = self.get_session()
 
-            session = db.query(Session).filter(
-                Session.session_token == session_token,
-                Session.is_active == True
+            session = db.query(UserSession).filter(
+                UserSession.session_token == session_token,
+                UserSession.is_active == True
             ).first()
 
             if not session:
