@@ -60,3 +60,6 @@ local/
 temp/
 tmp/
 backend/.last_dataset
+
+# Model weights (too large for GitHub)
+*.pt
